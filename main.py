@@ -54,7 +54,7 @@ if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
 # Google Sheets is the only data source. Credentials are loaded lazily by
 # get_sheets_session(), so a cold start never waits on an auth round-trip.
 APP_ENV = os.environ.get("APP_ENV", "uat").strip().lower()
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.39-free").strip()
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.40-free").strip()
 EMPLOYEE_LOOKUP_URL = "https://script.google.com/macros/s/AKfycbybmW6N7TxfsHqEa-Fx6ayy8M8xfjKGmTYO27izmbEoLJmQRrFD3i9c0XogP0fG6tlG/exec"
 
 # รายชื่อพนักงานสำหรับช่อง "เจ้าหน้าที่" บนใบคุมส่งสินค้า
@@ -626,6 +626,11 @@ def write_member_history_summaries(summaries: list):
         target_wave = str(int(summary["wave"]))
         target_branch = str(summary["branch"]).strip().upper()
         key = (target_wave, target_branch)
+
+        # Hiding a branch is specific to a Booking; it must never erase the
+        # Wave/branch source used when the same goods go on another Booking.
+        if summary.get("is_hidden"):
+            continue
 
         # Intentional zero corrections may clear an existing row, but never create a new zero row.
         if int(summary.get("total") or 0) <= 0 and key not in existing_map:
@@ -4668,6 +4673,13 @@ def reconcile_booking_actual_member_data(pairs: list, actuals: Optional[dict] = 
             context = _actual_pair_context(wave, branch, actuals=actuals, history=history)
             records = context["records"]
             if not records:
+                continue
+            # Hidden Booking records carry zero actuals. When every Booking
+            # is hidden, the goods may still go on an unplanned Booking: keep
+            # the existing Member Data quantities for that Wave and branch.
+            # An explicit edit to zero on a visible Booking is still saved.
+            if all(str(row.get("Is_Hidden") or "").strip().lower() in ("1", "true", "yes")
+                   for row in records.values()):
                 continue
             member_row = context["member_row"]
             aggregate = {

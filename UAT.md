@@ -31,7 +31,7 @@
 | `APP_ENV` | `uat` | แสดงบน `/api/health` |
 | `SCAN_FEATURE_ENABLED` | `false` | hold การสแกน → 423 (ต้องตรงกับ `SCAN_FEATURE_ENABLED` ใน `index.html`) |
 | `SCAN_DEMO_ONLY` | `true` | ถ้าเปิดสแกน จะแก้เฉพาะ memory ไม่เขียน Sheet |
-| `APP_VERSION` | `1.9.39-free` | เวอร์ชัน API; เวอร์ชันเว็บแยกกันและส่ง `app_version`/`api_version` คนละช่อง |
+| `APP_VERSION` | `1.9.40-free` | เวอร์ชัน API; เวอร์ชันเว็บแยกกันและส่ง `app_version`/`api_version` คนละช่อง |
 | `UAT_DATABASE_SPREADSHEET_ID` | `1RJcs…` | ที่เก็บ event log รวม Debug Events และยอดจริงแยก Booking |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | (secret) | สิทธิ์เขียน Sheets |
 
@@ -39,6 +39,7 @@
 
 ## Release notes
 
+- **API 1.9.40-free (2026-12-08):** keep existing Member Data quantities when all Booking records for a Wave/branch are hidden. Visible Booking edits, including explicit zero quantities, continue to update Member Data; Booking-specific visibility and Delivery report remain separate.
 - **Frontend 1.9.36-free / API 1.9.39-free (2026-12-01):** prepare the frontend for GitHub Pages and allow its exact origin in the API CORS configuration. The existing Render services were suspended for billing; the API still requires a compatible host and Google Sheets credentials before the GitHub Pages frontend can be used.
 - **Frontend 1.9.35-free / API 1.9.38-free (2026-11-21):** hide branches fully allocated to other trucks from the allocation selector, while retaining partial balances and the current truck's existing allocations. Correct legacy split lookup in Wave options.
 - **Frontend 1.9.34-free / API 1.9.37-free (2026-11-19):** return the saved Booking view after batch allocation, retry the read if the service restarts, and reduce concurrent full report reads on the Free service.
