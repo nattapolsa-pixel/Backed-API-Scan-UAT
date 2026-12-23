@@ -54,7 +54,7 @@ if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
 # Google Sheets is the only data source. Credentials are loaded lazily by
 # get_sheets_session(), so a cold start never waits on an auth round-trip.
 APP_ENV = os.environ.get("APP_ENV", "uat").strip().lower()
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.40-free").strip()
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.41-free").strip()
 EMPLOYEE_LOOKUP_URL = "https://script.google.com/macros/s/AKfycbybmW6N7TxfsHqEa-Fx6ayy8M8xfjKGmTYO27izmbEoLJmQRrFD3i9c0XogP0fG6tlG/exec"
 
 # รายชื่อพนักงานสำหรับช่อง "เจ้าหน้าที่" บนใบคุมส่งสินค้า
@@ -254,6 +254,7 @@ wave_monitoring_pick_date_cache = {
     "exact": {},
     "waves": {},
     "branches": {},
+    "branch_names": {},
     "bookings": {},
     "report_rows": {},
 }
@@ -1054,6 +1055,7 @@ def _load_wave_monitoring_pick_dates(force: bool = False) -> tuple:
     exact = {}
     wave_dates = {}
     expected_branches = {}
+    expected_branch_names = {}
     # Keep the source Booking association even when a report date is missing.
     # Member Data decides whether a Wave/branch exists; Wave_Monitoring is only
     # used to identify its original Booking and to authorize dated Report rows.
@@ -1080,12 +1082,14 @@ def _load_wave_monitoring_pick_dates(force: bool = False) -> tuple:
         wave_index = header_index.get("Wave_Number", 0)
         pick_date_index = header_index.get("Planned_Pick_Date", 1)
         booking_index = header_index.get("Vehicle_Booking_No", 8)
+        branch_name_index = header_index.get("Branch_Name", 9)
         branch_index = header_index.get("Branch_Code", 10)
         for row in reader:
-            required_width = max(wave_index, pick_date_index, booking_index, branch_index) + 1
+            required_width = max(wave_index, pick_date_index, booking_index, branch_name_index, branch_index) + 1
             row = list(row) + [""] * max(0, required_width - len(row))
             pick_date = _parse_pick_date(row[pick_date_index])
             booking = re.sub(r"\s+", "", str(row[booking_index] or "").upper())
+            branch_name = str(row[branch_name_index] or "").strip()
             branch = str(row[branch_index] or "").strip().upper()
             wave_tokens = _wave_tokens(row[wave_index])
             if booking and booking not in INVALID_BRANCH_STRINGS and branch:
@@ -1119,6 +1123,8 @@ def _load_wave_monitoring_pick_dates(force: bool = False) -> tuple:
                     exact[(booking.replace("-", ""), wave)] = pick_date
                     if branch:
                         expected_branches.setdefault((booking, wave), set()).add(branch)
+                        if branch_name:
+                            expected_branch_names.setdefault((wave, branch), branch_name)
                         # Wave_Monitoring is authoritative for the Booking of a
                         # concrete Wave+Branch. This avoids the old "last row
                         # wins" mistake when one Wave is shared by two Books.
@@ -1128,6 +1134,7 @@ def _load_wave_monitoring_pick_dates(force: bool = False) -> tuple:
                 "expires_at": time.time() + WAVE_MONITORING_CACHE_TTL_SECONDS,
                 "loaded_at": time.time(),
                 "exact": exact, "waves": wave_dates, "branches": expected_branches,
+                "branch_names": expected_branch_names,
                 "bookings": booking_by_branch,
                 "report_rows": report_rows,
             })
@@ -6067,6 +6074,34 @@ def expected_branches_for_wave(wave_no: str) -> set:
     }
 
 
+def expected_branch_name_map_for_wave(wave_no: str) -> dict:
+    """Return branch display names from the same Wave_Monitoring snapshot."""
+    digits = re.sub(r"\D", "", str(wave_no or ""))
+    if not digits:
+        return {}
+    wave = str(int(digits))
+    with wave_monitoring_pick_date_lock:
+        names = wave_monitoring_pick_date_cache.get("branch_names") or {}
+        return {
+            str(branch).strip().upper(): str(name).strip()
+            for (expected_wave, branch), name in names.items()
+            if str(expected_wave) == wave and str(name or "").strip()
+        }
+
+
+def missing_branch_details(wave_no: str, missing: list) -> list:
+    names = expected_branch_name_map_for_wave(wave_no)
+    return [{"code": str(branch).strip().upper(), "name": names.get(str(branch).strip().upper(), "")}
+            for branch in missing]
+
+
+def format_missing_branch_labels(wave_no: str, missing: list) -> str:
+    return ", ".join(
+        f"{item['code']} — {item['name']}" if item.get("name") else item["code"]
+        for item in missing_branch_details(wave_no, missing)
+    )
+
+
 def missing_wave_branches(wave_no: str, wave_data: dict, expected: set = None) -> list:
     expected = expected if expected is not None else expected_branches_for_wave(wave_no)
     actual = {
@@ -6114,13 +6149,14 @@ def load_complete_wave(wave_no: str, force_refresh: bool = False) -> dict:
         result["branch_completeness_warnings"] = [{
             "wave": str(int(digits)) if digits else str(wave_no or ""),
             "missing": missing,
+            "missing_branches": missing_branch_details(wave_no, missing),
             "expected": len(expected),
             "actual": len(expected) - len(missing),
         }]
         print(f"⚠️ UAT Wave [{wave_no}] returned with {len(missing)} monitored branches missing")
         return result
     if expected and missing:
-        details = ",".join(missing[:12])
+        details = format_missing_branch_labels(wave_no, missing[:12])
         raise HTTPException(
             status_code=409,
             detail=f"ข้อมูล Wave {wave_no} ยังมาไม่ครบ ขาด {len(missing)} สาขา ({details}) ระบบยังไม่เปิดข้อมูลบางส่วน",
@@ -6204,9 +6240,10 @@ def ensure_booking_source_complete(booking_no: str, booking_data: dict):
         absent = sorted(expected - actual)
         if absent:
             missing.append({"wave": wave, "missing": absent, "expected": len(expected), "actual": actual_count})
+            missing[-1]["missing_branches"] = missing_branch_details(wave, absent)
     if missing:
         details = "; ".join(
-            f"Wave {item['wave']} ขาด {len(item['missing'])} สาขา ({','.join(item['missing'][:5])})"
+            f"Wave {item['wave']} ขาด {len(item['missing'])} สาขา ({format_missing_branch_labels(item['wave'], item['missing'][:5])})"
             for item in missing
         )
         print(f"⚠️ UAT Booking [{booking}] incomplete: {details}")
@@ -6230,7 +6267,7 @@ def load_complete_booking(booking_no: str, force_refresh: bool = False) -> dict:
         missing = ensure_booking_source_complete(booking_no, booking_data)
     if missing:
         details = "; ".join(
-            f"Wave {item['wave']} ขาด {','.join(item['missing'][:8])}"
+            f"Wave {item['wave']} ขาด {format_missing_branch_labels(item['wave'], item['missing'][:8])}"
             for item in missing
         )
         print(f"⚠️ UAT Booking [{booking_no}] returned with incomplete monitored branches: {details}")
