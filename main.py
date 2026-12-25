@@ -364,6 +364,16 @@ uat_event_sheets_ready = False
 uat_event_cache = {}
 UAT_EVENT_CACHE_TTL_SECONDS = 45  # Free: ลด Sheets API calls; ทุกการเขียนยังล้าง cache ทันที
 uat_event_read_lock = Lock()
+uat_event_sheet_read_locks = {}
+
+
+def _uat_event_read_lock_for(sheet_name: str) -> Lock:
+    with uat_event_read_lock:
+        lock = uat_event_sheet_read_locks.get(sheet_name)
+        if lock is None:
+            lock = Lock()
+            uat_event_sheet_read_locks[sheet_name] = lock
+        return lock
 dashboard_operations_cache = {"expires_at": 0.0, "rows": []}
 dashboard_operations_lock = Lock()
 
@@ -438,7 +448,7 @@ def append_uat_event_rows(sheet_name: str, rows: list):
         timeout=SHEETS_HTTP_TIMEOUT,
     )
     response.raise_for_status()
-    with uat_event_read_lock:
+    with _uat_event_read_lock_for(sheet_name):
         uat_event_cache.pop(sheet_name, None)
 
 
@@ -457,9 +467,9 @@ def read_uat_event_records(sheet_name: str, force: bool = False) -> list:
     cached = uat_event_cache.get(sheet_name)
     if cached and not force and cached["expires_at"] > now:
         return _copy_flat_records(cached["records"])
-    # Single-flight: คำขอ Wave/Booking ที่เข้าพร้อมกันใช้ผลโหลด Sheet ชุดเดียวกัน
-    # แทนการยิง Google Sheets ซ้ำคนละ thread ตอน cache หมดอายุ
-    with uat_event_read_lock:
+    # Single-flight per tab so a slow read of a large tab (e.g. Document Overrides)
+    # never stalls reads of Booking Branch Actuals or Splits.
+    with _uat_event_read_lock_for(sheet_name):
         now = time.time()
         cached = uat_event_cache.get(sheet_name)
         if cached and not force and cached["expires_at"] > now:
@@ -6519,13 +6529,17 @@ def lookup_booking_branch_actual(branch_code: str, target_booking: str, wave_no:
     if not member_row:
         raise HTTPException(status_code=404, detail=f"ไม่พบสาขา {branch} ใน Wave {requested_wave} ของ Member Data")
     try:
-        monitoring_rows = load_fresh_wave_monitoring_report_rows()
+        load_wave_monitoring_pick_dates(force=False)
+        with wave_monitoring_pick_date_lock:
+            monitoring_rows = copy.deepcopy(wave_monitoring_pick_date_cache.get("report_rows") or {})
+        if not monitoring_rows:
+            monitoring_rows = load_fresh_wave_monitoring_report_rows()
     except Exception as exc:
         # The source lookup is Member Data. If monitoring is unavailable, keep
         # the option visible but do not claim Report dates are ready.
         print(f"⚠️ Wave_Monitoring metadata unavailable during Member Data branch lookup: {exc}")
         monitoring_rows = {}
-    actuals = get_booking_branch_actuals(force_refresh=True)
+    actuals = get_booking_branch_actuals(force_refresh=False)
     monitor = monitoring_rows.get((requested_wave, branch)) or {}
     context = _actual_pair_context(requested_wave, branch, target, monitoring_rows, actuals, history)
     source_key = _booking_actual_key(requested_wave, branch, context["source_booking"])[2]
