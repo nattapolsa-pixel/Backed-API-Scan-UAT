@@ -1443,9 +1443,19 @@ def record_document_overrides(summaries: list, emp_id: str, reason: str = ""):
     append_uat_event_rows("Document Overrides", rows_to_insert)
     print(f"✅ Saved {len(rows_to_insert)} document overrides to UAT Sheet")
 
+def _sync_report_inline_enabled() -> bool:
+    """Cloud Run request-based billing throttles CPU after responses return."""
+    return bool(os.environ.get("K_SERVICE"))
+
+
 def get_delivery_wave_meta(wave: str, booking: str = "") -> dict:
-    meta = get_sheet_meta_for_wave(wave)
+    meta = dict(get_sheet_meta_for_wave(wave) or {})
     resolved_booking = str(booking or meta.get("booking") or "").strip().upper()
+    if resolved_booking and not (meta.get("carrier") and meta.get("sender") and meta.get("plate")):
+        booking_meta = get_sheet_meta_for_booking(resolved_booking) or {}
+        for field in ("carrier", "sender", "plate"):
+            if not str(meta.get(field) or "").strip() and str(booking_meta.get(field) or "").strip():
+                meta[field] = booking_meta[field]
     return {
         **meta,
         "pick_date": get_wave_monitoring_pick_date(wave, resolved_booking),
@@ -5865,17 +5875,37 @@ def save_document_summary(data: DocumentSummaryBatchData, background_tasks: Back
     # has been accepted, so a slow free-tier request cannot fail the save.
     report_summaries = list(legacy_split_items if data.booking_actuals else normalized)
     if data.persist_overrides:
-        background_tasks.add_task(
-            sync_document_summary_reports_background,
-            copy.deepcopy(report_summaries),
-            list(affected_split_sources),
-            list(booking_actual_pairs),
-        )
-        report_sync = "queued"
+        if _sync_report_inline_enabled():
+            try:
+                sync_document_summary_reports_background(
+                    copy.deepcopy(report_summaries),
+                    list(affected_split_sources),
+                    list(booking_actual_pairs),
+                )
+                report_sync = "synced"
+            except Exception as exc:
+                print(f"🚨 Inline document summary report sync pending: {exc}")
+                report_sync = "sync_pending"
+        else:
+            background_tasks.add_task(
+                sync_document_summary_reports_background,
+                copy.deepcopy(report_summaries),
+                list(affected_split_sources),
+                list(booking_actual_pairs),
+            )
+            report_sync = "queued"
         sheet_warning = override_sheet_error
     elif data.sync_report:
-        queue_delivery_report_snapshots(report_summaries, delay_seconds=0.0)
-        report_sync = "queued"
+        if _sync_report_inline_enabled():
+            try:
+                sync_uat_delivery_report_summaries(report_summaries)
+                report_sync = "synced"
+            except Exception as exc:
+                print(f"🚨 Inline report snapshot sync pending: {exc}")
+                report_sync = "sync_pending"
+        else:
+            queue_delivery_report_snapshots(report_summaries, delay_seconds=0.0)
+            report_sync = "queued"
     else:
         # By default, opening or printing remains read-only. The frontend opts
         # in only after a verified shipping-document open; that path queues
@@ -5970,7 +6000,13 @@ def reset_document_overrides(data: ResetDocumentOverridesData, background_tasks:
                     document_overrides_overlay.pop(cache_key, None)
         queue_wave_totals_reconciliation(waves_to_clear, delay_seconds=0.5)
         if actual_pairs:
-            background_tasks.add_task(sync_booking_actual_pairs, actual_pairs)
+            if _sync_report_inline_enabled():
+                try:
+                    sync_booking_actual_pairs(actual_pairs)
+                except Exception as exc:
+                    print(f"🚨 Inline reset report sync pending: {exc}")
+            else:
+                background_tasks.add_task(sync_booking_actual_pairs, actual_pairs)
 
     return {"status": "success", "cleared_waves": waves_to_clear}
 
@@ -6679,12 +6715,22 @@ def add_booking_branch_actual(data: BookingBranchActualData, background_tasks: B
         record_document_overrides([summary], str(data.emp_id or "").strip(), "ADD_BOOKING_BRANCH")
     except Exception as exc:
         print(f"⚠️ Actual branch was recorded; document override mirror pending: {str(exc)[:180]}")
-    background_tasks.add_task(sync_booking_actual_pairs, pairs)
+    report_sync = "waiting_for_complete_dates"
+    if _sync_report_inline_enabled():
+        try:
+            sync_booking_actual_pairs(pairs)
+            report_sync = "synced" if monitoring_row else "waiting_for_complete_dates"
+        except Exception as exc:
+            print(f"🚨 Inline branch-add report sync pending: {exc}")
+            report_sync = "sync_pending"
+    else:
+        background_tasks.add_task(sync_booking_actual_pairs, pairs)
+        report_sync = "queued" if monitoring_row else "waiting_for_complete_dates"
     return {"status": "success", "wave_no": wave, "branch_code": branch,
             "target_booking": target, "allocated": requested,
             "warnings": summary.get("_actual_overages", {}),
             "source_booking_missing": not bool(source),
-            "report_sync": "queued" if monitoring_row else "waiting_for_complete_dates"}
+            "report_sync": report_sync}
 
 
 @app.post("/api/move-booking-branch")
@@ -6739,12 +6785,18 @@ def move_booking_branch(data: BookingBranchMoveData):
         {**moved_summary, "booking": old_booking, "is_hidden": True}
         for old_booking in sorted(obsolete_bookings - {"", target})
     ]
-    if old_booking_summaries:
-        queue_delivery_report_snapshots(old_booking_summaries, delay_seconds=0.0)
-    queue_delivery_report_snapshots([{
-        **moved_summary, "booking": target,
-    }], delay_seconds=0.0)
-    queue_branch_totals_reconciliation([(wave_clean, branch)], delay_seconds=0.5)
+    if _sync_report_inline_enabled():
+        try:
+            sync_uat_delivery_report_summaries([*old_booking_summaries, {**moved_summary, "booking": target}])
+        except Exception as exc:
+            print(f"🚨 Inline move report sync pending: {exc}")
+    else:
+        if old_booking_summaries:
+            queue_delivery_report_snapshots(old_booking_summaries, delay_seconds=0.0)
+        queue_delivery_report_snapshots([{
+            **moved_summary, "booking": target,
+        }], delay_seconds=0.0)
+        queue_branch_totals_reconciliation([(wave_clean, branch)], delay_seconds=0.5)
     # ส่งมุมมองปลายทางที่อ่านหลังบันทึกกลับใน response เดียว ป้องกันหน้าเว็บ
     # ยิง GET ถัดไปเร็วเกินไปแล้วเห็นข้อมูลก่อนย้าย.
     target_view = None
@@ -6858,9 +6910,18 @@ def split_booking_branches(data: BookingBranchSplitBatchData, background_tasks: 
         target_view = get_booking_data_internal(target, force_refresh=False)
     except Exception as exc:
         print(f"⚠️ Batch allocation saved; target view pending: {str(exc)[:180]}")
-    background_tasks.add_task(sync_booking_actual_pairs, pairs)
+    report_sync = "queued"
+    if _sync_report_inline_enabled():
+        try:
+            sync_booking_actual_pairs(pairs)
+            report_sync = "synced"
+        except Exception as exc:
+            print(f"🚨 Inline batch split report sync pending: {exc}")
+            report_sync = "sync_pending"
+    else:
+        background_tasks.add_task(sync_booking_actual_pairs, pairs)
     return {"status": "success", "target_booking": target, "source_booking": source,
-            "updated": len(previews), "report_sync": "queued", "target_view": target_view}
+            "updated": len(previews), "report_sync": report_sync, "target_view": target_view}
 
 
 @app.post("/api/split-booking-branch")
@@ -6937,7 +6998,13 @@ def split_booking_branch(data: BookingBranchSplitData, background_tasks: Backgro
                                   "is_hidden": source_was_hidden and not any(remaining.values())}
                 target_summary = {**common, "booking": target, **requested, "is_hidden": False}
                 pairs = persist_booking_branch_actuals([source_summary, target_summary], emp_id, reason, allow_overage=True)
-            background_tasks.add_task(sync_booking_actual_pairs, pairs)
+            if _sync_report_inline_enabled():
+                try:
+                    sync_booking_actual_pairs(pairs)
+                except Exception as exc:
+                    print(f"🚨 Inline split report sync pending: {exc}")
+            else:
+                background_tasks.add_task(sync_booking_actual_pairs, pairs)
             return {"status": "success", "message": "บันทึกยอดเข้ารถเรียบร้อย", "source_booking": source,
                     "target_booking": target, "allocated": requested, "target_view": None, "refresh_pending": False}
         existing_splits = [split for (split_wave, split_branch, split_target), split in all_splits.items()
@@ -6975,7 +7042,13 @@ def split_booking_branch(data: BookingBranchSplitData, background_tasks: Backgro
         # Queue both Booking rows before returning. No full Booking views or
         # report-sheet sorts are done in this request; the web refreshes its
         # target document separately after the durable event has been saved.
-        queue_report_summary_snapshots(split_report_summaries, delay_seconds=0.0)
+        if _sync_report_inline_enabled():
+            try:
+                sync_uat_delivery_report_summaries(split_report_summaries)
+            except Exception as exc:
+                print(f"🚨 Inline legacy split report sync pending: {exc}")
+        else:
+            queue_report_summary_snapshots(split_report_summaries, delay_seconds=0.0)
     return {"status": "success", "message": "แบ่งยอดเข้าสอง Booking เรียบร้อย",
             "source_booking": source, "target_booking": target, "allocated": requested,
             "target_view": None, "refresh_pending": False}
@@ -7472,6 +7545,12 @@ def run_pending_waves_refresh_in_background():
     finally:
         with is_refreshing_pending_waves_lock:
             is_refreshing_pending_waves = False
+
+@app.post("/api/reconcile-report")
+def trigger_reconcile_report(force: bool = True):
+    """Run Delivery Report reconciliation synchronously (safe on Cloud Run)."""
+    return reconcile_uat_delivery_report(force=force)
+
 
 # 🚀 [API] โหลดรายการ Wave
 @app.get("/api/pending-waves")
