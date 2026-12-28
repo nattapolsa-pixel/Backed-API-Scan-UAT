@@ -638,14 +638,12 @@ def write_member_history_summaries(summaries: list):
         target_branch = str(summary["branch"]).strip().upper()
         key = (target_wave, target_branch)
 
-        # Hiding a branch is specific to a Booking; it must never erase the
-        # Wave/branch source used when the same goods go on another Booking.
-        if summary.get("is_hidden"):
-            continue
-
-        # Intentional zero corrections may clear an existing row, but never create a new zero row.
-        if int(summary.get("total") or 0) <= 0 and key not in existing_map:
-            print(f"Member Data zero update skipped (no existing row) | {target_wave}/{target_branch}")
+        # Hiding or zeroing a Booking (including moving goods to an unplanned
+        # Booking or resetting a child truck) must never wipe the original
+        # Wave/branch totals in Member Data ("Control Outbound แก้ไข").
+        # Per-Booking views and Delivery report still track exact 0/hidden states.
+        if summary.get("is_hidden") or int(summary.get("total") or 0) <= 0:
+            print(f"Member Data non-zero preserved (skipped zero/hidden write) | {target_wave}/{target_branch}")
             continue
 
         if key in existing_map:
@@ -4719,7 +4717,12 @@ def reconcile_booking_actual_member_data(pairs: list, actuals: Optional[dict] = 
             for field in ACTUAL_FIELDS:
                 aggregate[field] = sum(_history_int(row.get(ACTUAL_VALUE_COLUMNS[field])) for row in records.values())
             aggregate["total"] = sum(aggregate[field] for field in REPORT_BOX_FIELDS)
-            aggregate["allow_zero_update"] = True
+            # Never overwrite Member Data ("Control Outbound แก้ไข") with zero:
+            # operators rely on this sheet for original Wave/branch totals even
+            # when a Booking is hidden, reset, or goods move to an unplanned Booking.
+            if aggregate["total"] <= 0:
+                continue
+            aggregate["allow_zero_update"] = False
             same = member_row and all(
                 _history_int(member_row.get(field)) == _history_int(aggregate.get(field))
                 for field in (*ACTUAL_FIELDS, "total")
