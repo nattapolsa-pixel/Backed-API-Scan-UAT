@@ -6456,7 +6456,7 @@ def get_wave_branch_options(wave_no: str, target_booking: str = ""):
     target_family = target_mapping.get("booking_split_family") or {}
     family_waves = {str(int(w)) for w in target_family.get("waves") or [] if str(w).isdigit()}
     split_records = get_booking_branch_splits() if target_family.get("role") == "child" else {}
-    actual_records = get_booking_branch_actuals() if target_family.get("role") == "child" else {}
+    actual_records = get_booking_branch_actuals(force_refresh=True) if target_family.get("role") == "child" else {}
     grouped = {}
     for item in data.get("lpn_list", []):
         branch = str(item.get("branch") or "").strip().upper()
